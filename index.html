@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>High-Scale Ballistic Solver</title>
+    <style>
+        :root {
+            --bg: #020617; --panel: #0f172a; --accent: #38bdf8;
+            --target: #fb7185; --bullet: #4ade80; --text: #f1f5f9;
+        }
+        body {
+            margin: 0; font-family: 'Inter', system-ui, sans-serif;
+            background: var(--bg); color: var(--text);
+            display: flex; height: 100vh; width: 100vw; overflow: hidden;
+        }
+        .sidebar {
+            width: 340px; min-width: 340px; background: var(--panel); padding: 20px;
+            overflow-y: auto; border-right: 1px solid #1e293b;
+            display: flex; flex-direction: column; gap: 12px; z-index: 10;
+        }
+        .main { flex: 1; position: relative; background: #000; overflow: hidden; cursor: grab; }
+        .main:active { cursor: grabbing; }
+        canvas { display: block; width: 100%; height: 100%; }
+        
+        h2 { margin: 0; font-size: 1.1rem; color: var(--accent); }
+        .group { background: #1e293b; padding: 12px; border-radius: 8px; border: 1px solid #334155; }
+        .group h3 { margin: 0 0 8px 0; font-size: 0.7rem; text-transform: uppercase; color: #94a3b8; letter-spacing: 0.05em; }
+        
+        .control { margin-bottom: 10px; }
+        .control label { display: flex; justify-content: space-between; font-size: 0.75rem; margin-bottom: 4px; }
+        .control label span { color: var(--accent); font-weight: 600; }
+        input[type=range] { width: 100%; cursor: pointer; accent-color: var(--accent); margin: 0; }
+
+        #stats {
+            position: absolute; top: 20px; left: 20px; background: rgba(2, 6, 23, 0.85);
+            padding: 16px; border-radius: 12px; border: 1px solid #334155;
+            font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; pointer-events: none;
+            backdrop-filter: blur(8px); line-height: 1.6; box-shadow: 0 10px 15px -3px rgba(0,0,0,0.5);
+        }
+        .hint { font-size: 0.7rem; color: #64748b; margin-top: 5px; }
+        .hit { color: var(--bullet); }
+        .miss { color: #fbbf24; }
+    </style>
+</head>
+<body>
+
+<div class="sidebar" id="ui">
+    <h2>Interceptor Engine</h2>
+    <div class="hint">Scroll to Zoom • Drag to Pan</div>
+    
+    <div class="group">
+        <h3 style="color:var(--target)">Target Vector</h3>
+        <div class="control"><label>X Position: <span id="v_t_posX">0</span></label><input type="range" id="t_posX" min="-200" max="200" value="-120"></div>
+        <div class="control"><label>Y Position: <span id="v_t_posY">0</span></label><input type="range" id="t_posY" min="0" max="200" value="40"></div>
+        <div class="control"><label>X Velocity: <span id="v_t_velX">0</span></label><input type="range" id="t_velX" min="-100" max="100" value="60"></div>
+        <div class="control"><label>Y Velocity: <span id="v_t_velY">0</span></label><input type="range" id="t_velY" min="-50" max="150" value="80"></div>
+        <div class="control"><label>Drag (Air): <span id="v_t_drag">0.5</span></label><input type="range" id="t_drag" min="0" max="1" step="0.01" value="0.2"></div>
+    </div>
+
+    <div class="group">
+        <h3 style="color:var(--bullet)">Interceptor Muzzle</h3>
+        <div class="control"><label>Muzzle Speed: <span id="v_b_speed">45</span></label><input type="range" id="b_speed" min="10" max="300" value="150"></div>
+        <div class="control"><label>Drag (Air): <span id="v_b_drag">0.2</span></label><input type="range" id="b_drag" min="0" max="1" step="0.01" value="0.05"></div>
+        <div class="control"><label>Gravity Scale: <span id="v_b_grav">1.0</span></label><input type="range" id="b_grav" min="0" max="2" step="0.1" value="1"></div>
+    </div>
+
+    <div class="group">
+        <h3>Precision</h3>
+        <div class="control"><label>Iterations: <span id="v_alg_iters">32</span></label><input type="range" id="alg_iters" min="1" max="128" value="64"></div>
+        <div class="control"><label>Sim Horizon: <span id="v_alg_time">10</span></label><input type="range" id="alg_time" min="1" max="50" value="15"></div>
+    </div>
+    
+    <button style="width:100%; padding:10px; border-radius:6px; border:none; background:var(--accent); color:#000; font-weight:700; cursor:pointer;" onclick="resetSim()">RESET SIMULATION</button>
+</div>
+
+<div class="main" id="viewport">
+    <canvas id="simCanvas"></canvas>
+    <div id="stats">Initializing...</div>
+</div>
+
+<script>
+const GRAVITY = -9.81;
+const DT = 0.02;
+
+class Vec2 {
+    constructor(x, y) { this.x = x; this.y = y; }
+    add(v) { return new Vec2(this.x + v.x, this.y + v.y); }
+    sub(v) { return new Vec2(this.x - v.x, this.y - v.y); }
+    mult(s) { return new Vec2(this.x * s, this.y * s); }
+    dot(v) { return this.x * v.x + this.y * v.y; }
+    mag() { return Math.sqrt(this.x * this.x + this.y * this.y); }
+    normalized() { let m = this.mag(); return m === 0 ? new Vec2(0,0) : new Vec2(this.x/m, this.y/m); }
+    static dist(a, b) { return a.sub(b).mag(); }
+}
+
+// Camera / View State
+let zoom = 4.0;
+let pan = { x: 0, y: 0 };
+let isPanning = false;
+let lastMouse = { x: 0, y: 0 };
+
+const canvas = document.getElementById('simCanvas');
+const ctx = canvas.getContext('2d');
+let targetBody, bulletBody, solution, accumulator = 0, lastTime = 0, simTime = 0;
+let targetTrail = [], bulletTrail = [];
+
+class Box2DPhysics {
+    static getDisplacement(v0, drag, t, acc) {
+        if (drag <= 0.0001) return (v0 * t) + (0.5 * acc * t * (t + DT));
+        const d = drag * DT, D = 1.0 / (1.0 + d), n = t / DT, A = acc * DT;
+        const Dn = Math.pow(D, n), omD = Math.max(1-D, 1e-7);
+        return ((v0 * D * (1 - Dn) / omD) + ((A * D / omD) * (n - D * (1 - Dn) / omD))) * DT;
+    }
+
+    static getPosAtT(state, t) {
+        return new Vec2(
+            state.pos.x + this.getDisplacement(state.vel.x, state.drag, t, 0),
+            state.pos.y + this.getDisplacement(state.vel.y, state.drag, t, GRAVITY * state.gravityScale)
+        );
+    }
+
+    static step(obj) {
+        obj.vel.y += (GRAVITY * obj.gravityScale) * DT;
+        const dragFactor = 1.0 / (1.0 + obj.drag * DT);
+        obj.vel.x *= dragFactor;
+        obj.vel.y *= dragFactor;
+        obj.pos.x += obj.vel.x * DT;
+        obj.pos.y += obj.vel.y * DT;
+    }
+}
+
+function solveIterative(target, bulletBase, bulletSpeed, maxIters, maxT) {
+    let t = 1.0; 
+    let bestT = t, bestAngle = 0, minErr = Infinity, steps = [];
+
+    for(let i=0; i < maxIters; i++) {
+        const tPos = Box2DPhysics.getPosAtT(target, t);
+        const ghostState = { pos: bulletBase.pos, vel: new Vec2(0,0), drag: bulletBase.drag, gravityScale: bulletBase.gravityScale };
+        const bGravPos = Box2DPhysics.getPosAtT(ghostState, t);
+        const reach = Box2DPhysics.getDisplacement(bulletSpeed, bulletBase.drag, t, 0);
+        
+        const dist = Vec2.dist(bGravPos, tPos);
+        const err = dist - reach;
+        const currentAngle = Math.atan2(tPos.y - bGravPos.y, tPos.x - bGravPos.x);
+
+        steps.push({ t, tPos, bGravPos, reach });
+
+        if (Math.abs(err) < minErr) {
+            minErr = Math.abs(err);
+            bestT = t;
+            bestAngle = currentAngle;
+        }
+
+        if (Math.abs(err) < 0.1) break;
+
+        const toward = tPos.sub(bulletBase.pos).normalized();
+        const relVel = bulletSpeed - target.vel.dot(toward);
+        t += err / Math.max(relVel, 1.0);
+        if (t <= 0 || t > maxT) break;
+    }
+    return { steps, bestT, bestAngle, minErr, success: minErr < 1.0 };
+}
+
+function resetSim() {
+    const getV = (id) => parseFloat(document.getElementById(id).value);
+    document.querySelectorAll('#ui input').forEach(i => {
+        const span = document.getElementById('v_' + i.id);
+        if(span) span.innerText = i.value;
+    });
+
+    targetBody = {
+        pos: new Vec2(getV('t_posX'), getV('t_posY')),
+        vel: new Vec2(getV('t_velX'), getV('t_velY')),
+        drag: getV('t_drag'),
+        gravityScale: 1.0
+    };
+
+    const bulletBase = { pos: new Vec2(0, 0), drag: getV('b_drag'), gravityScale: getV('b_grav') };
+    solution = solveIterative(targetBody, bulletBase, getV('b_speed'), getV('alg_iters'), getV('alg_time'));
+
+    bulletBody = {
+        pos: new Vec2(0, 0),
+        vel: new Vec2(Math.cos(solution.bestAngle), Math.sin(solution.bestAngle)).mult(getV('b_speed')),
+        drag: bulletBase.drag,
+        gravityScale: bulletBase.gravityScale
+    };
+
+    document.getElementById('stats').innerHTML = `
+        <span class="${solution.success ? 'hit' : 'miss'}">${solution.success ? 'CONVERGED' : 'BEST GUESS'}</span><br>
+        ANGLE: ${(solution.bestAngle * 180 / Math.PI).toFixed(1)}°<br>
+        T-TIME: ${solution.bestT.toFixed(2)}s<br>
+        PRECISION: ${solution.minErr.toFixed(3)}m
+    `;
+
+    accumulator = 0; simTime = 0; targetTrail = []; bulletTrail = [];
+}
+
+function update(time) {
+    const frameTime = Math.min((time - lastTime) / 1000, 0.1);
+    lastTime = time;
+    accumulator += frameTime;
+
+    while (accumulator >= DT) {
+        targetTrail.push({x: targetBody.pos.x, y: targetBody.pos.y});
+        bulletTrail.push({x: bulletBody.pos.x, y: bulletBody.pos.y});
+        Box2DPhysics.step(targetBody);
+        Box2DPhysics.step(bulletBody);
+        accumulator -= DT;
+        simTime += DT;
+        if (simTime > solution.bestT + 3 || targetBody.pos.y < -100) { resetSim(); break; }
+    }
+    draw();
+    requestAnimationFrame(update);
+}
+
+function draw() {
+    canvas.width = canvas.clientWidth; canvas.height = canvas.clientHeight;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    
+    ctx.save();
+    // Apply Camera (Zoom & Pan)
+    ctx.translate(canvas.width / 2 + pan.x, canvas.height * 0.8 + pan.y);
+    ctx.scale(zoom, -zoom); 
+
+    // Dynamic Grid based on scale
+    const gridStep = zoom < 1 ? 100 : (zoom < 5 ? 50 : 10);
+    ctx.strokeStyle = '#1e293b'; ctx.lineWidth = 1/zoom;
+    for(let i=-1000; i<=1000; i+=gridStep) {
+        ctx.beginPath(); ctx.moveTo(i, -200); ctx.lineTo(i, 1000); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(-1000, i); ctx.lineTo(1000, i); ctx.stroke();
+    }
+
+    // Solve Viz (Calculation steps)
+    solution.steps.forEach((s, i) => {
+        const a = (i / solution.steps.length) * 0.3;
+        ctx.strokeStyle = `rgba(56, 189, 248, ${a})`;
+        ctx.beginPath(); ctx.arc(s.bGravPos.x, s.bGravPos.y, s.reach, 0, 6.28); ctx.stroke();
+        ctx.fillStyle = `rgba(251, 113, 133, ${a})`;
+        ctx.beginPath(); ctx.arc(s.tPos.x, s.tPos.y, 1, 0, 6.28); ctx.fill();
+    });
+
+    // Trails
+    drawTrail(targetTrail, 'rgba(251, 113, 133, 0.4)');
+    drawTrail(bulletTrail, 'rgba(74, 222, 128, 0.4)');
+
+    // Objects
+    ctx.lineWidth = 2/zoom;
+    ctx.fillStyle = '#fb7185';
+    ctx.beginPath(); ctx.arc(targetBody.pos.x, targetBody.pos.y, 2, 0, 7); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#4ade80';
+    ctx.beginPath(); ctx.arc(bulletBody.pos.x, bulletBody.pos.y, 1.2, 0, 7); ctx.fill(); ctx.stroke();
+
+    if (Vec2.dist(targetBody.pos, bulletBody.pos) < 3) {
+        ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(targetBody.pos.x, targetBody.pos.y, 4, 0, 7); ctx.fill();
+    }
+
+    ctx.restore();
+}
+
+function drawTrail(p, c) {
+    if (p.length < 2) return;
+    ctx.strokeStyle = c; ctx.lineWidth = 2/zoom;
+    ctx.beginPath(); ctx.moveTo(p[0].x, p[0].y);
+    for(let i=0; i<p.length; i+=2) ctx.lineTo(p[i].x, p[i].y);
+    ctx.stroke();
+}
+
+// Interaction listeners
+canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const delta = e.deltaY > 0 ? 0.9 : 1.1;
+    zoom = Math.min(Math.max(zoom * delta, 0.1), 50);
+}, { passive: false });
+
+canvas.addEventListener('mousedown', (e) => { isPanning = true; lastMouse = { x: e.clientX, y: e.clientY }; });
+window.addEventListener('mousemove', (e) => {
+    if (!isPanning) return;
+    pan.x += (e.clientX - lastMouse.x);
+    pan.y += (e.clientY - lastMouse.y);
+    lastMouse = { x: e.clientX, y: e.clientY };
+});
+window.addEventListener('mouseup', () => isPanning = false);
+
+document.querySelectorAll('input').forEach(i => i.addEventListener('input', resetSim));
+resetSim();
+requestAnimationFrame(update);
+</script>
+</body>
+</html>
